@@ -314,8 +314,12 @@ public class IconProvider {
      *       centering in CustomAdaptiveIconDrawable, and PorterDuff.Mode.CLEAR on reused bitmaps
      *   8 — cap non-adaptive/icon-pack visible span at ICON_VISIBLE_AREA_FACTOR (0.92f) and
      *       separate monochrome themed layer from colored custom icon pack base icon
+     *   (held at 3) — replace shape-blind 27% noMixinNeeded heuristic with exact active mask
+     *       coverage check against CustomAdaptiveIconDrawable.sMask, tighten substantial-bounds
+     *       threshold to 62%, and guard against translucent outer shells; constant reset to 3
+     *       for the upcoming release since older development builds are not in active use
      */
-    private static final int LAWNCHAIR_RENDER_VERSION = 8;
+    private static final int LAWNCHAIR_RENDER_VERSION = 3;
 
     /**
      * Refreshes the system state definition used to check the validity of an app icon.

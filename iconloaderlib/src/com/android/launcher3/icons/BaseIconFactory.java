@@ -24,6 +24,7 @@ import android.graphics.Bitmap.Config;
 import android.graphics.BitmapShader;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.PaintFlagsDrawFilter;
 import android.graphics.Path;
@@ -38,7 +39,6 @@ import android.graphics.drawable.InsetDrawable;
 import android.os.Build;
 import android.os.UserHandle;
 import android.util.SparseArray;
-import android.util.SparseIntArray;
 
 import androidx.annotation.ColorInt;
 import androidx.annotation.IntDef;
@@ -51,6 +51,7 @@ import com.android.launcher3.util.FlagOp;
 import com.android.launcher3.util.UserIconInfo;
 
 import java.lang.annotation.Retention;
+import java.nio.ByteBuffer;
 
 import app.lawnchair.icons.CustomAdaptiveIconDrawable;
 import app.lawnchair.icons.ExtendedBitmapDrawable;
@@ -83,26 +84,42 @@ public class BaseIconFactory implements AutoCloseable {
     // AdaptiveIconGenerator constants
     // -----------------------------------------------------------------------
 
-    private static final int NUMBER_OF_COLORS_GUESSTIMATION = 45;
-
     // Net scale inside the adaptive mask viewport is 0.7f * scale (1.5x layer bounds *
     // LEGACY_ICON_SCALE). Using 1.45f maps the visible bounds to 101.5% of the mask viewport
     // (~0.75% bleed per side), preventing edge gaps from anti-aliasing or sub-pixel rounding
     // while keeping artwork framing intact.
     private static final float FULL_BLEED_ICON_SCALE = 1.45f;
 
-    // Scale applied when an icon is squarish and opaque enough to fill the mask without a
-    // background mix-in (e.g. One UI squircles, rounded squares, circles). Previously 1.40f
-    // mapped to 98% of the mask viewport, guaranteeing visible background gaps even on Circle.
-    private static final float NO_MIXIN_ICON_SCALE = 1.45f;
-
-    // Icons with this many unique posterized colors or fewer are treated as "single color".
-    private static final int SINGLE_COLOR_LIMIT = 5;
-
     // Pixels at or above this alpha are considered fully opaque for analysis purposes.
-    // Intentionally stricter than IconNormalizer's threshold (40) to match the original
-    // AdaptiveIconGenerator behavior precisely.
+    // Intentionally stricter than IconNormalizer's threshold (40) to ignore faint legacy
+    // drop shadows, matching the original AdaptiveIconGenerator behavior.
     private static final int ADAPTIVE_MIN_VISIBLE_ALPHA = 0xEF;
+
+    // Alpha threshold matching IconNormalizer.MIN_VISIBLE_ALPHA for tracking the full visible
+    // bounding box (including semi-transparent outer glows, borders, or translucent shells).
+    private static final int MIN_VISIBLE_BOUNDS_ALPHA = 40;
+
+    // Resolution used to rasterize CustomAdaptiveIconDrawable.sMask for active mask coverage
+    // checks (64x64 = 4 KB, cached per mask Path reference).
+    private static final int MASK_SAMPLE_SIZE = 64;
+
+    // Maximum fraction of interior active-mask pixels allowed to be transparent (alpha < 0xEF)
+    // for a legacy icon to be scaled to fill the mask cleanly. Rejects shapes that do not fill
+    // the current mask (e.g. circles on Squircle/Square/Teardrop, logos, shields, badges) so
+    // they stay cleanly framed inside the adaptive background instead of being over-zoomed.
+    private static final float MASK_COVERAGE_MAX_TRANSPARENT = 0.015f;
+
+    // Minimum fraction of the drawable canvas that the opaque bounding box must span on both
+    // axes to qualify for mask-fill scaling. Accepts 72/108 (66.7%) adaptive-exported PNGs and
+    // standard 38/48 (79%) legacy tiles, while preventing small ~50% centered symbols from
+    // getting magnified ~2x.
+    private static final float MIN_MASK_FILL_CANVAS_FRACTION = 0.62f;
+
+    // Minimum ratio of opaque bounds (alpha >= 0xEF) to full visible bounds (alpha > 40) on
+    // both axes. Faint legacy drop shadows stay ~90-98%, while icons with wide translucent
+    // outer borders/glows fall below 85% and are kept on the normal wrapped path so their
+    // outer shell is not cropped off.
+    private static final float MIN_OPAQUE_TO_VISIBLE_RATIO = 0.85f;
 
     // If more than this fraction of pixels are transparent, the icon is foreground art on
     // a transparent canvas — it has no natural background color. In that case we skip color
@@ -143,6 +160,11 @@ public class BaseIconFactory implements AutoCloseable {
     private Bitmap mWhiteShadowLayer;
     /** Bitmap used for {@link BitmapShader} to mask Adaptive Icons when drawing */
     private Bitmap mShaderBitmap;
+    /** Cached 64x64 alpha mask of the active CustomAdaptiveIconDrawable.sMask */
+    @Nullable
+    private Path mCachedMaskPath;
+    @Nullable
+    private byte[] mCachedMaskAlpha;
 
     private int mWrapperBackgroundColor = DEFAULT_WRAPPER_BACKGROUND;
 
@@ -426,125 +448,128 @@ public class BaseIconFactory implements AutoCloseable {
     // -----------------------------------------------------------------------
 
     /**
-     * Reduces color complexity by grouping nearby RGB values together (posterization).
-     *
-     * Quantizes each R/G/B channel to 4 bits (16 buckets per channel, step of 16), then
-     * packs them into a single int used as a histogram key. Nearby colors map to the same
-     * bucket so one truly dominant color wins cleanly even in photos with slight gradients.
-     * Returns -1 as a defensive guard for underflow.
+     * Returns a cached {@code MASK_SAMPLE_SIZE x MASK_SAMPLE_SIZE} ALPHA_8 pixel array
+     * representing the active icon mask ({@link CustomAdaptiveIconDrawable#sMask}), or a
+     * centered circle fallback if {@code sMask} has not been initialized yet.
      */
-    private static int posterizeColor(int pixel) {
-        int r = ((pixel >> 16) & 0xFF) >> 4;
-        int g = ((pixel >> 8)  & 0xFF) >> 4;
-        int b = (pixel         & 0xFF) >> 4;
-        int result = (r << 8) | (g << 4) | b;
-        return result < 0 ? -1 : result;
+    @NonNull
+    private byte[] getActiveMaskAlpha() {
+        final Path maskPath = CustomAdaptiveIconDrawable.sMask;
+        if (mCachedMaskAlpha != null && mCachedMaskPath == maskPath) {
+            return mCachedMaskAlpha;
+        }
+
+        final Bitmap maskBitmap = Bitmap.createBitmap(
+                MASK_SAMPLE_SIZE, MASK_SAMPLE_SIZE, Bitmap.Config.ALPHA_8);
+        final Canvas maskCanvas = new Canvas(maskBitmap);
+        final Paint maskPaint = new Paint(ANTI_ALIAS_FLAG);
+        maskPaint.setColor(BLACK);
+
+        if (maskPath != null) {
+            final Matrix matrix = new Matrix();
+            final float scale = MASK_SAMPLE_SIZE / CustomAdaptiveIconDrawable.MASK_SIZE;
+            matrix.setScale(scale, scale);
+            final Path scaledMask = new Path();
+            maskPath.transform(matrix, scaledMask);
+            maskCanvas.drawPath(scaledMask, maskPaint);
+        } else {
+            final float radius = MASK_SAMPLE_SIZE / 2f;
+            maskCanvas.drawCircle(radius, radius, radius, maskPaint);
+        }
+
+        final byte[] maskAlpha = new byte[MASK_SAMPLE_SIZE * MASK_SAMPLE_SIZE];
+        final ByteBuffer buffer = ByteBuffer.wrap(maskAlpha);
+        buffer.rewind();
+        maskBitmap.copyPixelsToBuffer(buffer);
+        maskBitmap.recycle();
+
+        mCachedMaskPath = maskPath;
+        mCachedMaskAlpha = maskAlpha;
+        return maskAlpha;
     }
 
     /**
-     * Returns true if the given drawable is entirely (or almost entirely) a single opaque color.
+     * Checks whether the icon's opaque bounding box {@code [bLeft..bLeft+aWidth, bTop..bTop+aHeight]}
+     * completely fills the active icon mask when scaled by {@link #FULL_BLEED_ICON_SCALE}.
      *
-     * Used to detect whether an adaptive icon's background is plain white before deciding
-     * whether to recolor it. For ColorDrawable inputs this is a direct integer comparison.
-    /**
-     * Returns true if the given drawable is entirely (or almost entirely) a single opaque color.
-     *
-     * Used to detect whether an adaptive icon's background is plain white before deciding
-     * whether to recolor it. For ColorDrawable inputs this is a direct integer comparison.
-     * For other drawables we rasterize to a 64x64 thumbnail and scan every opaque pixel.
-     *
-     * BOUNDS CONTRACT: To avoid mutating the original drawable's bounds (which caused blank
-     * icons when the drawable was later used inside FixedScaleDrawable), we obtain a fresh
-     * copy via getConstantState().newDrawable(). The copy starts with empty bounds, we set
-     * them only on the copy, and the original is never touched. If constantState is null,
-     * we fall back to the save/restore approach but only restore to non-empty bounds.
+     * Maps every strictly-interior pixel of the cached {@link #MASK_SAMPLE_SIZE} active mask
+     * onto the exact sub-region of the opaque bounding box that would be visible inside the mask
+     * viewport, and requires the transparent pixel fraction ({@code alpha < ADAPTIVE_MIN_VISIBLE_ALPHA})
+     * to be at most {@link #MASK_COVERAGE_MAX_TRANSPARENT}.
      */
-    private static boolean isSingleColor(@Nullable Drawable drawable, int color) {
-        if (drawable == null) {
+    private boolean doesIconFillActiveMask(
+            @NonNull int[] pixels, int width, int height,
+            int bLeft, int bTop, float aWidth, float aHeight) {
+        final byte[] maskAlpha = getActiveMaskAlpha();
+        // When scaled by FULL_BLEED_ICON_SCALE * (max(iconW, iconH) / min(aW, aH)), the narrower
+        // opaque dimension spans (0.7f * FULL_BLEED_ICON_SCALE) of the mask viewport (~101.5%),
+        // centered on the opaque bounding box. Projecting the mask viewport back into icon pixels
+        // therefore covers a square of side viewportPx centered inside [bLeft..bRight, bTop..bBottom].
+        final float viewportPx = Math.min(aWidth, aHeight) / (0.7f * FULL_BLEED_ICON_SCALE);
+        final float startX = bLeft + (aWidth - viewportPx) * 0.5f;
+        final float startY = bTop + (aHeight - viewportPx) * 0.5f;
+
+        int interiorMaskPixels = 0;
+        int transparentInsideMask = 0;
+
+        for (int my = 0; my < MASK_SAMPLE_SIZE; my++) {
+            final int py = Math.min(height - 1, Math.max(0,
+                    (int) (startY + ((my + 0.5f) / MASK_SAMPLE_SIZE) * viewportPx)));
+            final int iconRowOffset = py * width;
+            final int maskRowOffset = my * MASK_SAMPLE_SIZE;
+
+            for (int mx = 0; mx < MASK_SAMPLE_SIZE; mx++) {
+                // Only sample pixels firmly inside the mask (ignoring the 1px anti-aliased rim).
+                if ((maskAlpha[maskRowOffset + mx] & 0xFF) < 0xF0) {
+                    continue;
+                }
+                interiorMaskPixels++;
+                final int px = Math.min(width - 1, Math.max(0,
+                        (int) (startX + ((mx + 0.5f) / MASK_SAMPLE_SIZE) * viewportPx)));
+                final int alpha = (pixels[iconRowOffset + px] >> 24) & 0xFF;
+                if (alpha < ADAPTIVE_MIN_VISIBLE_ALPHA) {
+                    transparentInsideMask++;
+                }
+            }
+        }
+
+        if (interiorMaskPixels == 0) {
             return false;
         }
-        if (drawable instanceof ColorDrawable) {
-            return ((ColorDrawable) drawable).getColor() == color;
-        }
-
-        // Use a fresh copy so we never set bounds on the original drawable.
-        Drawable rasterTarget = null;
-        final Drawable.ConstantState cs = drawable.getConstantState();
-        if (cs != null) {
-            rasterTarget = cs.newDrawable().mutate();
-        }
-
-        final int sampleSize = 64;
-        Bitmap bitmap = Bitmap.createBitmap(sampleSize, sampleSize, Bitmap.Config.ARGB_8888);
-        Canvas canvas = new Canvas(bitmap);
-
-        if (rasterTarget != null) {
-            // Draw the copy — original bounds are untouched.
-            rasterTarget.setBounds(0, 0, sampleSize, sampleSize);
-            rasterTarget.draw(canvas);
-        } else {
-            // constantState unavailable — save and restore original bounds.
-            // Only restore to non-empty bounds to avoid breaking drawable state.
-            final Rect savedBounds = new Rect(drawable.getBounds());
-            drawable.setBounds(0, 0, sampleSize, sampleSize);
-            drawable.draw(canvas);
-            if (!savedBounds.isEmpty()) {
-                drawable.setBounds(savedBounds);
-            }
-        }
-
-        int[] pixels = new int[sampleSize * sampleSize];
-        bitmap.getPixels(pixels, 0, sampleSize, 0, 0, sampleSize, sampleSize);
-        bitmap.recycle();
-
-        for (int pixel : pixels) {
-            int alpha = (pixel >> 24) & 0xFF;
-            if (alpha < ADAPTIVE_MIN_VISIBLE_ALPHA) {
-                continue;
-            }
-            if ((pixel & 0x00FFFFFF) != (color & 0x00FFFFFF)) {
-                return false;
-            }
-        }
-        return true;
+        return ((float) transparentInsideMask / interiorMaskPixels) <= MASK_COVERAGE_MAX_TRANSPARENT;
     }
 
     /**
-     * Core pixel-level analysis replicating the old AdaptiveIconGenerator.loop() logic.
+     * Core pixel-level analysis adapted from Lawnchair 9's AdaptiveIconGenerator.
      *
      * Steps:
-     *   1. Rasterize the drawable to a bitmap using its intrinsic size.
-     *   2. Walk pixels to find the visible bounding box and check squarishness.
-     *   3. Compute padding-corrected transparency thresholds (10% = full-bleed,
-     *      27% = no-mixin) matching the original AdaptiveIconGenerator constants.
-     *   4. If the icon is mostly transparent (> TRANSPARENT_BACKGROUND_THRESHOLD),
-     *      it has no natural background — mark isMostlyTransparent=true and use white.
-     *      Caller decides the final color based on recolor preference.
-     *   5. Build a posterized RGB histogram in the same pass to find dominant color.
-     *   6. For full-bleed / noMixin icons: backgroundColor = white (same as default).
-     *      bestRGB is tracked but only controls SCALE, never background color.
-     *      See the comment in normalizeAndWrapToAdaptiveIcon for the full rationale.
-     *   7. For normal icons with padding, always return white. Caller applies
-     *      getWrapperBackgroundColor() if recolor is enabled.
+     *   1. Rasterize the drawable to a bitmap using its intrinsic size without mutating bounds.
+     *   2. Single-pass scan for both opaque bounds (alpha >= ADAPTIVE_MIN_VISIBLE_ALPHA),
+     *      full visible bounds (alpha > MIN_VISIBLE_BOUNDS_ALPHA), and overall transparency.
+     *   3. Determine whether the icon cleanly fills the active icon mask shape (squarish,
+     *      substantial canvas coverage >= 62%, no large translucent outer shell, and <= 1.5%
+     *      transparent pixels inside the active mask viewport). Only icons that truly fill the
+     *      active mask are scaled edge-to-edge; all other legacy icons stay cleanly framed on
+     *      the adaptive background at normalizerScale.
+     *   4. If a non-mask-filling icon is mostly transparent (> TRANSPARENT_BACKGROUND_THRESHOLD),
+     *      mark isMostlyTransparent=true so the caller uses white instead of tinting thin strokes.
      *
      * NOTE: The HSL-blend-toward-0xFF333333 path from the old implementation has been
-     * removed entirely. That path caused FDM, Hunter, and other dark-logo icons to get
-     * deep-blue or charcoal backgrounds. Background coloring for normal icons now always
-     * goes through Palette + forced-lightness (getWrapperBackgroundColor), which the user
-     * can tune via pref_coloredBackgroundLightness.
+     * removed entirely. Background coloring for normal icons now always goes through
+     * Palette + forced-lightness (getWrapperBackgroundColor), which the user can tune via
+     * pref_coloredBackgroundLightness.
      *
      * BOUNDS CONTRACT: This method MUST NOT mutate the original drawable's bounds.
-     * See the detailed comment in the old implementation for the full explanation.
      *
-     * @param extractee    Raw legacy icon or adaptive foreground layer to analyze.
-     * @param out          Receives isFullBleed, noMixinNeeded, isMostlyTransparent,
-     *                     backgroundColor, normalizerScale, and visible dimensions.
+     * @param extractee    Raw legacy icon to analyze.
+     * @param out          Receives fillsMask, isMostlyTransparent, backgroundColor,
+     *                     normalizerScale, visible dimensions, and centering offsets.
      */
     private void analyzeIconPixels(
             @NonNull Drawable extractee,
             @NonNull AdaptiveIconAnalysis out) {
 
-        // Step 0: normalizer scale (used by caller for the default scale path).
+        // Step 0: normalizer scale (used by caller for the default wrapped path).
         // IconNormalizer.getScale() also calls setBounds() on the drawable, but it does
         // so only on AdaptiveIconDrawable sub-types (returns early). For non-adaptive
         // drawables it uses its OWN internal Bitmap canvas and a fresh setBounds call
@@ -597,26 +622,34 @@ public class BaseIconFactory implements AutoCloseable {
             }
         }
 
-        if (!bitmap.hasAlpha()) {
-            out.isFullBleed      = true;
-            out.fullBleedChecked = true;
-        }
-
         final int totalPixels = width * height;
         final int[] pixels = new int[totalPixels];
         bitmap.getPixels(pixels, 0, width, 0, 0, width, height);
         bitmap.recycle();
 
-        // Step 2: visible bounding box.
+        // Step 2: single-pass scan for opaque bounds (alpha >= ADAPTIVE_MIN_VISIBLE_ALPHA),
+        // full visible bounds (alpha > MIN_VISIBLE_BOUNDS_ALPHA), and overall transparency.
         int bLeft = width, bRight = -1, bTop = height, bBottom = -1;
+        int vLeft = width, vRight = -1, vTop = height, vBottom = -1;
+        int transparentScore = 0;
+
         for (int y = 0; y < height; y++) {
+            final int rowOffset = y * width;
             for (int x = 0; x < width; x++) {
-                int alpha = (pixels[y * width + x] >> 24) & 0xFF;
+                final int alpha = (pixels[rowOffset + x] >> 24) & 0xFF;
+                if (alpha > MIN_VISIBLE_BOUNDS_ALPHA) {
+                    if (x < vLeft)   vLeft   = x;
+                    if (x > vRight)  vRight  = x;
+                    if (y < vTop)    vTop    = y;
+                    if (y > vBottom) vBottom = y;
+                }
                 if (alpha >= ADAPTIVE_MIN_VISIBLE_ALPHA) {
                     if (x < bLeft)   bLeft   = x;
                     if (x > bRight)  bRight  = x;
                     if (y < bTop)    bTop    = y;
                     if (y > bBottom) bBottom = y;
+                } else {
+                    transparentScore++;
                 }
             }
         }
@@ -629,6 +662,8 @@ public class BaseIconFactory implements AutoCloseable {
 
         final float aWidth  = bRight  - bLeft   + 1;
         final float aHeight = bBottom - bTop    + 1;
+        final float vWidth  = vRight  - vLeft   + 1;
+        final float vHeight = vBottom - vTop    + 1;
 
         // Visible bounding-box center offset (normalized fraction of drawable dimensions)
         // so FixedScaleDrawable centers asymmetric icons (e.g. icons with drop shadows or
@@ -636,152 +671,58 @@ public class BaseIconFactory implements AutoCloseable {
         out.offsetX = 0.5f - (bLeft + bRight + 1f) / (2f * width);
         out.offsetY = 0.5f - (bTop + bBottom + 1f) / (2f * height);
 
-        // Symmetric squarishness check (previous upper bound 1.005f rejected icons even
-        // 1px taller than wide, causing them to drop out of noMixinNeeded and shrink).
-        final float ratio            = aHeight / aWidth;
-        final boolean isSquareish    = ratio > 0.99f && ratio < 1.01f;
-        final boolean almostSquarish = isSquareish || (ratio > 0.96f && ratio < 1.04f);
+        // Step 3: active mask-fill eligibility check.
+        // Replaces the old shape-blind 27% noMixinNeeded heuristic (which falsely blew up
+        // circles on non-circle masks, shields, badges, and logos) with an exact coverage check
+        // against the active CustomAdaptiveIconDrawable.sMask.
+        final float ratio = aHeight / aWidth;
+        final boolean almostSquarish = ratio > 0.95f && ratio < 1.05f;
+        final boolean hasSubstantialBounds =
+                aWidth >= width * MIN_MASK_FILL_CANVAS_FRACTION
+                && aHeight >= height * MIN_MASK_FILL_CANVAS_FRACTION;
+        final boolean noLargeTranslucentShell =
+                aWidth >= vWidth * MIN_OPAQUE_TO_VISIBLE_RATIO
+                && aHeight >= vHeight * MIN_OPAQUE_TO_VISIBLE_RATIO;
 
-        if (!isSquareish && !out.fullBleedChecked) {
-            out.isFullBleed      = false;
-            out.fullBleedChecked = true;
-        }
-
-        // Step 3: padding-corrected transparency thresholds.
-        // Fractional bounds derived from the pixel bounding box, matching the original
-        // AdaptiveIconGenerator "addPixels" calculation (bounds.left/top/right/bottom).
-        final float fracLeft   = (float) bLeft                  / width;
-        final float fracTop    = (float) bTop                   / height;
-        final float fracRight  = (float) (width  - 1 - bRight)  / width;
-        final float fracBottom = (float) (height - 1 - bBottom) / height;
-        final float adjHeight  = height * (1f - fracTop - fracBottom);
-        final float paddingPixels =
-                fracLeft   * width  * adjHeight
-              + fracTop    * height * width
-              + fracRight  * width  * adjHeight
-              + fracBottom * height * width;
-        final int addPixels = Math.round(paddingPixels);
-
-        // Measure interior transparency against the visible bounding-box area (aWidth * aHeight)
-        // rather than totalPixels so outer transparent padding doesn't distort the corner ratio.
-        final float visibleArea  = aWidth * aHeight;
-        final int maxTransparent = Math.round(visibleArea * 0.10f) + addPixels;
-        final int noMixinScore   = Math.round(visibleArea * 0.27f) + addPixels;
-
-        // Step 4: single-pass scan — transparency count + RGB histogram.
-        SparseIntArray rgbScoreHistogram = new SparseIntArray(NUMBER_OF_COLORS_GUESSTIMATION);
-        int highScore        = 0;
-        int bestRGB          = 0;
-        int transparentScore = 0;
-
-        for (int pixel : pixels) {
-            int alpha = (pixel >> 24) & 0xFF;
-            if (alpha < ADAPTIVE_MIN_VISIBLE_ALPHA) {
-                transparentScore++;
-                if (transparentScore > maxTransparent && !out.fullBleedChecked) {
-                    out.isFullBleed      = false;
-                    out.fullBleedChecked = true;
-                }
-                continue;
-            }
-            int rgb = posterizeColor(pixel & 0x00FFFFFF);
-            if (rgb < 0) {
-                continue;
-            }
-            int currentScore = rgbScoreHistogram.get(rgb) + 1;
-            rgbScoreHistogram.append(rgb, currentScore);
-            if (currentScore > highScore) {
-                highScore = currentScore;
-                bestRGB   = rgb;
-            }
-        }
-
-        // Restore full alpha on the winning color.
-        bestRGB |= 0xFF << 24;
-
-        // Require the visible shape to span at least half the canvas on both axes before
-        // treating it as full-bleed / no-mixin, preventing tiny centered symbols from over-zooming
-        // while still handling padded squircles/circles (e.g. 72dp icons inside a 108dp canvas).
-        final boolean hasSubstantialBounds = aWidth >= width * 0.5f && aHeight >= height * 0.5f;
-
-        // If fullBleed was never definitively set to false, the icon must be full bleed.
-        if (!out.fullBleedChecked) {
-            out.isFullBleed = hasSubstantialBounds;
-        }
-
-        // Step 5: no-mixin shortcut (evaluated before the overall transparent-fraction guard so
-        // solid padded squircles/circles aren't misclassified as thin transparent line-art).
-        out.noMixinNeeded = !out.isFullBleed
+        out.fillsMask = almostSquarish
                 && hasSubstantialBounds
-                && almostSquarish
-                && (transparentScore <= noMixinScore);
+                && noLargeTranslucentShell
+                && doesIconFillActiveMask(pixels, width, height, bLeft, bTop, aWidth, aHeight);
 
-        // Background color is ALWAYS white for full-bleed and noMixin icons.
-        //
-        // Previous code used bestRGB here, reasoning that a color-matched background
-        // would look "seamless" at the shape-mask corners. In practice this produced the
-        // exact opposite effect: icons whose dominant pixel color is a strong hue
-        // (Mobile JKN = solid blue, Camera = red, LetsVPN = purple gradient) got a
-        // brightly-colored background that was clearly visible at the corners of circle
-        // or squircle shapes — what the user described as the "deep blue mask".
-        //
-        // The correct behavior (per the design spec) is:
-        //   "if the icon completely fills the canvas, don't do anything" — i.e. the
-        //   background is irrelevant for truly full-bleed icons because no gap is visible.
-        //   For icons with a tiny gap (noMixin), white is the safe universal default.
-        //
-        // bestRGB is still tracked in case callers need it in the future, but it is NOT
-        // written into out.backgroundColor. The background decision is left to the caller,
-        // which applies getWrapperBackgroundColor() (white forced to lightness 1.0 by
-        // default, or a tinted color when recolor is enabled).
-        if (out.isFullBleed || out.noMixinNeeded) {
-            out.backgroundColor = DEFAULT_WRAPPER_BACKGROUND;
-            out.aWidth     = aWidth;
-            out.aHeight    = aHeight;
-            out.iconWidth  = width;
-            out.iconHeight = height;
-            return;
-        }
-
-        // Step 6: transparent-background guard.
-        // If the majority of pixels are transparent, the icon is foreground art on a
-        // transparent canvas. Mark it so the caller can decide the background (white).
-        // We do NOT attempt to extract a representative color from thin strokes because
-        // that produces wrong tints (deep-blue on Apktool M, dark tints on Google icons).
-        final float transparentFraction = (float) transparentScore / totalPixels;
-        if (transparentFraction > TRANSPARENT_BACKGROUND_THRESHOLD) {
-            out.isMostlyTransparent = true;
-            out.backgroundColor = DEFAULT_WRAPPER_BACKGROUND;
-            out.aWidth     = aWidth;
-            out.aHeight    = aHeight;
-            out.iconWidth  = width;
-            out.iconHeight = height;
-            return;
-        }
-
-        // Step 7: normal icon with visible padding — always white.
-        // Caller applies getWrapperBackgroundColor() when recolor is enabled.
+        // Background color is ALWAYS white/neutral by default; caller applies
+        // getWrapperBackgroundColor() (Palette + lightness) when recolor is enabled.
         out.backgroundColor = DEFAULT_WRAPPER_BACKGROUND;
         out.aWidth     = aWidth;
         out.aHeight    = aHeight;
         out.iconWidth  = width;
         out.iconHeight = height;
+
+        // Step 4: transparent-background guard for non-mask-filling icons.
+        // If the majority of pixels are transparent, the icon is foreground art on a
+        // transparent canvas. Mark it so the caller uses white instead of extracting a
+        // wrong tint from thin colored strokes.
+        if (!out.fillsMask) {
+            final float transparentFraction = (float) transparentScore / totalPixels;
+            if (transparentFraction > TRANSPARENT_BACKGROUND_THRESHOLD) {
+                out.isMostlyTransparent = true;
+            }
+        }
     }
 
     /**
      * Value object carrying the results of {@link #analyzeIconPixels}.
      */
     private static class AdaptiveIconAnalysis {
-        boolean isFullBleed         = false;
-        boolean fullBleedChecked    = false;
-        boolean noMixinNeeded       = false;
+        // True when the icon's opaque bounds cleanly fill the active icon mask shape
+        // without cropping a translucent outer shell or magnifying a small symbol.
+        boolean fillsMask           = false;
         // True when > TRANSPARENT_BACKGROUND_THRESHOLD of pixels are transparent.
         // Indicates the icon is thin line-art on a transparent canvas — no natural
         // background color can be extracted, so caller should use white.
         boolean isMostlyTransparent = false;
         int     backgroundColor     = DEFAULT_WRAPPER_BACKGROUND;
         float   normalizerScale     = 1f;
-        // Visible (non-padded) dimensions — used to compute per-type upscale factors.
+        // Visible (non-padded) dimensions — used to compute upscale factors when fillsMask is true.
         float   aWidth     = 0f;
         float   aHeight    = 0f;
         int     iconWidth  = 0;
@@ -843,7 +784,7 @@ public class BaseIconFactory implements AutoCloseable {
             // CASE 3 — LEGACY (non-adaptive) ICON
             //
             // When Smart Backgrounds (colorizeBackground) is ON:
-            //   Run pixel analysis to detect fullBleed/noMixin for accurate scale
+            //   Run pixel analysis to detect icons that cleanly fill the active mask
             //   and use Palette for background color.
             //
             // When Smart Backgrounds is OFF:
@@ -864,11 +805,8 @@ public class BaseIconFactory implements AutoCloseable {
                 FixedScaleDrawable foreground = new FixedScaleDrawable();
                 foreground.setDrawable(icon);
 
-                if (analysis.isFullBleed || analysis.noMixinNeeded) {
+                if (analysis.fillsMask) {
                     foreground.setOffset(analysis.offsetX, analysis.offsetY);
-                    float baseScale = analysis.noMixinNeeded
-                            ? NO_MIXIN_ICON_SCALE
-                            : FULL_BLEED_ICON_SCALE;
                     if (analysis.aWidth > 0 && analysis.aHeight > 0
                             && analysis.iconWidth > 0 && analysis.iconHeight > 0) {
                         // Scale by max(iconW, iconH) / min(aW, aH) so the narrower visible
@@ -876,9 +814,9 @@ public class BaseIconFactory implements AutoCloseable {
                         // aspect-ratio normalization.
                         float upScale = Math.max(analysis.iconWidth, analysis.iconHeight)
                                 / Math.min(analysis.aWidth, analysis.aHeight);
-                        foreground.setScale(baseScale * upScale);
+                        foreground.setScale(FULL_BLEED_ICON_SCALE * upScale);
                     } else {
-                        foreground.setScale(baseScale);
+                        foreground.setScale(FULL_BLEED_ICON_SCALE);
                     }
                 } else {
                     foreground.setScale(analysis.normalizerScale);
@@ -886,7 +824,7 @@ public class BaseIconFactory implements AutoCloseable {
 
                 // Background: white/gray based on lightness when colorize is OFF.
                 // Colored (Palette + lightness) only when treatWhiteAdaptive is ON.
-                // isFullBleed/noMixin affect SCALE only, not background color.
+                // fillsMask affects SCALE only, not background color.
                 final int bgColor;
                 if (analysis.isMostlyTransparent) {
                     bgColor = DEFAULT_WRAPPER_BACKGROUND;
