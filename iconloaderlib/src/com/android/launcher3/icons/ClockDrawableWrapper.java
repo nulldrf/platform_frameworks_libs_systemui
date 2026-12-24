@@ -23,8 +23,6 @@ import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.res.Resources;
 import android.graphics.Bitmap;
-import android.graphics.BlendMode;
-import android.graphics.BlendModeColorFilter;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.ColorFilter;
@@ -41,6 +39,8 @@ import android.os.SystemClock;
 import android.util.Log;
 
 import androidx.annotation.NonNull;
+import androidx.core.graphics.BlendModeColorFilterCompat;
+import androidx.core.graphics.BlendModeCompat;
 import androidx.core.util.Supplier;
 import com.android.launcher3.icons.cache.CacheLookupFlag;
 import com.android.launcher3.icons.mono.ThemedIconDrawable;
@@ -361,7 +361,8 @@ public class ClockDrawableWrapper extends CustomAdaptiveIconDrawable implements 
                 tintedDrawable.setTint(colors[1]);
                 info = themeData.copyForIcon(tintedDrawable);
                 bg = themeBackground;
-                bgFilter = new BlendModeColorFilter(colors[0], BlendMode.SRC_IN);
+                bgFilter = BlendModeColorFilterCompat.createBlendModeColorFilterCompat(
+                        colors[0], BlendModeCompat.SRC_IN);
             } else {
                 info = animInfo;
                 themedFgColor = NO_COLOR;
