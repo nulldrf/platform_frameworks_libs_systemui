@@ -53,9 +53,6 @@ import java.util.function.IntFunction;
 import app.lawnchair.icons.ClockMetadata;
 import app.lawnchair.icons.CustomAdaptiveIconDrawable;
 
-import androidx.core.graphics.BlendModeColorFilterCompat;
-import androidx.core.graphics.BlendModeCompat;
-
 /**
  * Wrapper over {@link AdaptiveIconDrawable} to intercept icon flattening logic for dynamic
  * clock icons
